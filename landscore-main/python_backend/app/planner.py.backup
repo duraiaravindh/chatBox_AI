@@ -1,0 +1,366 @@
+"""
+planner.py - Intent Detection Engine (Hardened)
+
+Detects user intent from natural language queries using regex patterns.
+Returns a QueryPlan that specifies WHAT to query (not the SQL itself).
+
+ARCHITECTURE GUARANTEE:
+  - NEVER generates SQL
+  - NEVER accesses the database
+  - NEVER reads table/column schema
+  - ONLY analyzes user message and returns QueryPlan
+  - Output is validated by orchestrator before SQL generation
+
+INTENT PRIORITY (strictly enforced):
+  1. PROP_ID - Direct property lookup by ID
+  2. AGGREGATE - COUNT/AVG/SUM/MIN/MAX queries
+  3. SPATIAL (4 variants) - Geographic queries with PostGIS
+  4. SELECT - Default fallback for generic SELECT
+
+Each intent maps to a SPECIFIC SQL pattern defined in sql_builder.py.
+Planner MUST NOT make SQL decisions.
+"""
+
+import re
+import logging
+from typing import Optional, Dict, Any, List, Tuple
+from app.models import (
+    QueryPlan,
+    IntentType,
+    Filter,
+    Aggregate,
+    TableReference,
+    SpatialOperation,
+    JoinClause
+)
+
+logger = logging.getLogger(__name__)
+
+# ============================================================================
+# REGEX PATTERN DEFINITIONS (Organized by Priority)
+# ============================================================================
+
+# PRIORITY 1: PROP_ID - Direct property lookup (HIGHEST PRIORITY)
+PROP_ID_PATTERNS = [
+    r'property\s*(?:id|#|number)?\s*:?\s*(\d{6,8})',
+    r'prop(?:erty)?\s*(?:id|#|number)?\s*:?\s*(\d{6,8})',
+    r'find\s+property\s*(?:id)?\s+(\d{6,8})',
+    r'lookup\s+property\s*(?:id)?\s+(\d{6,8})',
+    r'show\s+property\s+(\d{6,8})',
+    r'get\s+property\s+(\d{6,8})',
+    r'^(\d{6,8})(?:\s+property)?$',
+]
+
+# PRIORITY 2: AGGREGATE - COUNT/AVG/SUM/MIN/MAX
+AGGREGATE_PATTERNS = {
+    'COUNT': [
+        r'how\s+many\s+(?:properties|parcels|owners)',
+        r'count\s+(?:all\s+)?(?:properties|parcels|owners)',
+        r'total\s+(?:number\s+)?(?:properties|parcels|owners)',
+        r'number\s+of\s+(?:properties|parcels|owners)',
+        r'(?:properties|parcels|owners)\s+total',
+    ],
+    'AVG': [
+        r'average\s+(?:market\s+)?(?:value|price)',
+        r'mean\s+(?:market\s+)?(?:value|price)',
+        r'typical\s+(?:value|price)',
+    ],
+    'SUM': [
+        r'total\s+(?:value|price|market\s+value)',
+        r'sum\s+(?:value|price)',
+        r'combined\s+(?:value|price)',
+    ],
+    'MIN': [
+        r'minimum\s+(?:value|price)',
+        r'lowest\s+(?:value|price)',
+    ],
+    'MAX': [
+        r'maximum\s+(?:value|price)',
+        r'highest\s+(?:value|price)',
+    ],
+}
+
+# Priority 3a: SPATIAL_PARCELS_IN_ZIPCODE
+PARCELS_IN_ZIPCODE_PATTERNS = [
+    r'(?:parcels|properties)\s+in\s+(?:zip\s*code|zip)\s*:?\s*(\d{5})',
+    r'zip\s*(?:code)?\s*:?\s*(\d{5})',
+]
+
+# Priority 3b: SPATIAL_PARCELS_IN_JURISDICTION
+PARCELS_IN_JURISDICTION_PATTERNS = [
+    r'(?:parcels|properties)\s+in\s+(?:city|jurisdiction|city\s+of)\s*:?\s*(\w+)',
+    r'(?:city|jurisdiction)\s*:?\s*(\w+)',
+]
+
+# Priority 3c: SPATIAL_PARCELS_INTERSECT_WATER
+PARCELS_INTERSECT_WATER_PATTERNS = [
+    r'(?:parcels|properties)\s+(?:near|intersect|within)\s+(?:water|waterbody|water\s+bodies)',
+    r'(?:water|waterbody|water\s+bodies)',
+]
+
+# Priority 3d: SPATIAL_OWNERS_IN_JURISDICTION
+OWNERS_IN_JURISDICTION_PATTERNS = [
+    r'(?:owners|owner\s+names?)\s+in\s+(?:city|jurisdiction)\s*:?\s*(\w+)',
+    r'who\s+owns\s+(?:properties|parcels)\s+in\s+(?:city|jurisdiction)\s*:?\s*(\w+)',
+]
+
+# Priority 4: SELECT - Fallback
+SELECT_PATTERNS = [
+    r'(?:show|find|get|display|list|search)\s+',
+    r'(?:properties|parcels|land|owners)',
+]
+
+# ============================================================================
+# HELPER FUNCTIONS
+# ============================================================================
+
+def _extract_match(patterns: List[str], text: str) -> Optional[Any]:
+    """
+    Try to match text against a list of regex patterns.
+    Returns the first match group if found, else None.
+    """
+    text_lower = text.lower()
+    for pattern in patterns:
+        match = re.search(pattern, text_lower)
+        if match:
+            return match.group(1) if match.groups() else match.group(0)
+    return None
+
+
+def _detect_aggregate(text: str) -> Optional[tuple[str, Optional[str]]]:
+    """
+    Detect aggregate function and optional column.
+    Returns (function, column) tuple or None.
+    """
+    for fn, patterns in AGGREGATE_PATTERNS.items():
+        if _extract_match(patterns, text):
+            # Try to extract column name
+            column = None
+            if 'count' in text.lower():
+                column = "*"  # COUNT(*) is default
+            else:
+                # For other aggregates, try to find column
+                if 'market' in text.lower() and 'value' in text.lower():
+                    column = "market_value"
+                elif 'assessed' in text.lower() and 'value' in text.lower():
+                    column = "assessed_val"
+                elif 'value' in text.lower():
+                    column = "market_value"  # Default to market_value
+                else:
+                    column = "market_value"  # Safe default
+            
+            return (fn, column)
+    
+    return None
+
+
+def _detect_spatial_zipcode(text: str) -> Optional[str]:
+    """Detect PARCELS_IN_ZIPCODE intent. Returns zipcode if found."""
+    return _extract_match(PARCELS_IN_ZIPCODE_PATTERNS, text)
+
+
+def _detect_spatial_jurisdiction(text: str) -> Optional[str]:
+    """Detect PARCELS_IN_JURISDICTION intent. Returns jurisdiction name if found."""
+    return _extract_match(PARCELS_IN_JURISDICTION_PATTERNS, text)
+
+
+def _detect_spatial_water(text: str) -> bool:
+    """Detect PARCELS_INTERSECT_WATER intent."""
+    return bool(_extract_match(PARCELS_INTERSECT_WATER_PATTERNS, text))
+
+
+def _detect_owners_in_jurisdiction(text: str) -> Optional[str]:
+    """Detect SPATIAL_OWNERS_IN_JURISDICTION intent. Returns jurisdiction if found."""
+    return _extract_match(OWNERS_IN_JURISDICTION_PATTERNS, text)
+
+
+# ============================================================================
+# MAIN PLANNER FUNCTION
+# ============================================================================
+
+def plan_query(message: str) -> Optional[QueryPlan]:
+    """
+    Detect user intent and return a QueryPlan.
+    
+    Priority order:
+    1. PROP_ID - Direct property lookup
+    2. AGGREGATE - COUNT/AVG/SUM/MIN/MAX
+    3. SPATIAL variants
+    4. SELECT - Default fallback
+    
+    Args:
+        message: User's natural language query
+    
+    Returns:
+        QueryPlan object or None if no intent detected
+    
+    Examples:
+        >>> plan = plan_query("Property 12345")
+        >>> plan.intent
+        IntentType.PROP_ID
+        
+        >>> plan = plan_query("How many properties in the database?")
+        >>> plan.intent
+        IntentType.AGGREGATE
+    """
+    
+    if not message or not message.strip():
+        return None
+    
+    # ========================================================================
+    # PRIORITY 1: PROP_ID - Direct property lookup
+    # ========================================================================
+    
+    prop_id = _extract_match(PROP_ID_PATTERNS, message)
+    if prop_id:
+        return QueryPlan(
+            intent=IntentType.PROP_ID,
+            from_table=TableReference(
+                schema_name="non_spatial",
+                table_name="property_details"
+            ),
+            select=["prop_id", "py_owner_name", "py_addr_city", "market_value"],
+            filters=[
+                Filter(column="prop_id", operator="=", value=prop_id)
+            ],
+            limit=100,
+            explanation=f"Direct property lookup by ID: {prop_id}"
+        )
+    
+    # ========================================================================
+    # PRIORITY 2: AGGREGATE - COUNT/AVG/SUM/MIN/MAX
+    # ========================================================================
+    
+    aggregate_result = _detect_aggregate(message)
+    if aggregate_result:
+        fn, column = aggregate_result
+        
+        return QueryPlan(
+            intent=IntentType.AGGREGATE,
+            from_table=TableReference(
+                schema_name="non_spatial",
+                table_name="property_details"
+            ),
+            select=[],
+            aggregates=[
+                Aggregate(fn=fn, column=column, alias=fn.lower())
+            ],
+            limit=100,
+            explanation=f"Aggregate query: {fn}({column})"
+        )
+    
+    # ========================================================================
+    # PRIORITY 3: SPATIAL Queries (4 variants)
+    # ========================================================================
+    
+    # 3a: SPATIAL_PARCELS_IN_ZIPCODE
+    zipcode = _detect_spatial_zipcode(message)
+    if zipcode:
+        return QueryPlan(
+            intent=IntentType.SPATIAL_PARCELS_IN_ZIPCODE,
+            from_table=TableReference(
+                schema_name="spatial",
+                table_name="parcels"
+            ),
+            select=["parcel_id", "prop_id", "owner_name", "size_acres"],
+            spatial=SpatialOperation(
+                relation="within",
+                target_table=TableReference(
+                    schema_name="spatial",
+                    table_name="zipcode"
+                ),
+                filter_column="zipcode",
+                filter_value=zipcode
+            ),
+            limit=100,
+            explanation=f"Parcels within zipcode: {zipcode}"
+        )
+    
+    # 3b: SPATIAL_PARCELS_IN_JURISDICTION
+    jurisdiction = _detect_spatial_jurisdiction(message)
+    if jurisdiction:
+        return QueryPlan(
+            intent=IntentType.SPATIAL_PARCELS_IN_JURISDICTION,
+            from_table=TableReference(
+                schema_name="spatial",
+                table_name="parcels"
+            ),
+            select=["parcel_id", "prop_id", "owner_name", "size_acres"],
+            spatial=SpatialOperation(
+                relation="within",
+                target_table=TableReference(
+                    schema_name="spatial",
+                    table_name="jurisdiction"
+                ),
+                filter_column="city_name",
+                filter_value=jurisdiction
+            ),
+            limit=100,
+            explanation=f"Parcels within jurisdiction: {jurisdiction}"
+        )
+    
+    # 3c: SPATIAL_PARCELS_INTERSECT_WATER
+    if _detect_spatial_water(message):
+        return QueryPlan(
+            intent=IntentType.SPATIAL_PARCELS_INTERSECT_WATER,
+            from_table=TableReference(
+                schema_name="spatial",
+                table_name="parcels"
+            ),
+            select=["parcel_id", "prop_id", "owner_name", "size_acres"],
+            spatial=SpatialOperation(
+                relation="intersects",
+                target_table=TableReference(
+                    schema_name="spatial",
+                    table_name="waterbodies"
+                ),
+                filter_column=None,
+                filter_value=None
+            ),
+            limit=100,
+            explanation="Parcels intersecting waterbodies"
+        )
+    
+    # 3d: SPATIAL_OWNERS_IN_JURISDICTION (who owns properties in jurisdiction)
+    jurisdiction_for_owners = _detect_owners_in_jurisdiction(message)
+    if jurisdiction_for_owners:
+        return QueryPlan(
+            intent=IntentType.SPATIAL_OWNERS_IN_JURISDICTION,
+            from_table=TableReference(
+                schema_name="spatial",
+                table_name="parcels"
+            ),
+            select=["owner_name"],
+            spatial=SpatialOperation(
+                relation="within",
+                target_table=TableReference(
+                    schema_name="spatial",
+                    table_name="jurisdiction"
+                ),
+                filter_column="city_name",
+                filter_value=jurisdiction_for_owners
+            ),
+            group_by=["owner_name"],
+            limit=100,
+            explanation=f"Property owners in jurisdiction: {jurisdiction_for_owners}"
+        )
+    
+    # ========================================================================
+    # PRIORITY 4: SELECT - Default fallback
+    # ========================================================================
+    
+    if _extract_match(SELECT_PATTERNS, message):
+        return QueryPlan(
+            intent=IntentType.SELECT,
+            from_table=TableReference(
+                schema_name="non_spatial",
+                table_name="property_details"
+            ),
+            select=["prop_id", "py_owner_name", "py_addr_city", "market_value"],
+            limit=100,
+            explanation="Generic property details query"
+        )
+    
+    # No intent detected
+    logger.warning(f"No intent detected for message: {message}")
+    return None

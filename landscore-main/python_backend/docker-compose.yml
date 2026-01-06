@@ -1,0 +1,65 @@
+version: '3.8'
+
+services:
+  # =========================================================================
+  # PostgreSQL Database with PostGIS
+  # =========================================================================
+  postgres:
+    image: postgis/postgis:15-3.3
+    container_name: landscore-db
+    environment:
+      POSTGRES_DB: landscore
+      POSTGRES_USER: landscore
+      POSTGRES_PASSWORD: landscore
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    networks:
+      - landscore
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U landscore -d landscore"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # =========================================================================
+  # Python FastAPI Backend
+  # =========================================================================
+  api:
+    build: .
+    container_name: landscore-api
+    environment:
+      DB_HOST: postgres
+      DB_PORT: 5432
+      DB_NAME: landscore
+      DB_USER: landscore
+      DB_PASSWORD: landscore
+      SERVER_HOST: 0.0.0.0
+      SERVER_PORT: 8000
+      DEBUG: "true"
+      ENABLE_CORS: "true"
+      CORS_ORIGINS: "http://localhost:5173,http://localhost:3000"
+    ports:
+      - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - landscore
+    volumes:
+      - .:/app
+    command: python -m uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+
+# =========================================================================
+# Volumes
+# =========================================================================
+volumes:
+  postgres_data:
+
+# =========================================================================
+# Networks
+# =========================================================================
+networks:
+  landscore:
+    driver: bridge
